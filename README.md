@@ -1,200 +1,92 @@
-# 🗄️ Distributed DB Demo
+# Distributed DB demo
 
-A self-contained distributed database simulation built with **PostgreSQL**, **Node.js**, and **Docker Compose**. Demonstrates horizontal sharding, fault injection, live rebalancing, and a full observability stack — all running locally with a single command.
+A small distributed database you can break on purpose. Two PostgreSQL masters each own three shards, a Node.js backend decides where rows go, and a web dashboard lets you insert data, stop shards, bring them back and rebalance. Everything runs locally in Docker Compose, with Prometheus, Grafana and Loki alongside so you can watch what happens.
 
----
-
-## 🏗️ Architecture
+The data is a fake shop inventory (`barang`) with an ID, a name and a stock count. Master 1 holds food and groceries, master 2 holds household and non-food items.
 
 ```
-                        ┌─────────────────────────────────────┐
-                        │           Backend (Node.js)          │
-                        │        REST API  ·  Dashboard UI     │
-                        └────────┬──────────────┬─────────────┘
-                                 │              │
-               ┌─────────────────┘              └──────────────────┐
-               ▼                                                    ▼
-      ┌─────────────────┐                               ┌─────────────────┐
-      │    Master 1     │                               │    Master 2     │
-      │ Food & Grocery  │                               │ Household/Non-  │
-      │  (port 5432)    │                               │  Food (5433)    │
-      └──┬───┬───┬──────┘                               └──┬───┬───┬──────┘
-         │   │   │                                          │   │   │
-    ┌────┘ ┌─┘ └─┐                                    ┌────┘ ┌─┘ └─┐
-    ▼      ▼     ▼                                     ▼      ▼     ▼
- shard1  shard2 shard3                             shard4  shard5 shard6
- (5434)  (5435) (5436)                             (5437)  (5438) (5439)
+backend :3000
+ ├── master1 :5432 ── shard1 :5434, shard2 :5435, shard3 :5436
+ └── master2 :5433 ── shard4 :5437, shard5 :5438, shard6 :5439
 ```
 
-| Layer | Stack |
-|---|---|
-| **Database** | PostgreSQL 15 (2 masters, 6 shards) |
-| **Backend** | Node.js + Express |
-| **Metrics** | Prometheus + cAdvisor + postgres-exporter |
-| **Dashboards** | Grafana (auto-provisioned) |
-| **Logging** | Loki + Promtail + Winston |
-| **Orchestration** | Docker Compose |
+A master keeps every row in its half of the data, plus a `target_shard` column saying which shard has the copy. Each shard starts with 100 rows. There are no replicas.
 
----
+## Running it
 
-## 🚀 Quick Start
-
-### Prerequisites
-- [Docker Desktop](https://www.docker.com/products/docker-desktop/) (with Compose)
-
-### Run
+You need Docker with Compose.
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/distributed-db-demo.git
-cd distributed-db-demo
-
-# (Optional) configure credentials
-cp .env.example .env
-
-docker compose up -d
+git clone https://github.com/Deeeezw/DBMS.git
+cd DBMS
+docker compose -p distr up -d --build
 ```
 
-Wait ~30 seconds for all databases to initialize, then open:
+Keep the `-p distr`. Promtail only collects logs from a Compose project with that name, so without it the container logs never reach Loki.
 
-| Service | URL |
+| | |
 |---|---|
-| **Dashboard UI** | http://localhost:3000 |
-| **Grafana** | http://localhost:3001 (admin / admin) |
-| **Prometheus** | http://localhost:9090 |
-| **Loki** | http://localhost:3100 |
+| Dashboard | http://localhost:3000 |
+| Grafana | http://localhost:3001 (opens without a login) |
+| Prometheus | http://localhost:9090 |
 
----
+The seed SQL only runs when the volumes are empty. To go back to the original 600 rows:
 
-## ✨ Features
+```bash
+docker compose -p distr down -v
+docker compose -p distr up -d
+```
 
-### Data Management
-- **Bulk insert** — generate N random items, auto-distributed across the least-loaded shards
-- **Manual insert** — specify exact item name, ID, and stock count
-- **Delete item** — remove a record from its master and all associated shards atomically
-- **Live search** — filter the full row view by name or ID in real time
+`.env.example` isn't wired up yet. The credentials are written directly in `docker-compose.yml`, so change them there.
 
-### Fault Simulation
-- **Kill / Recover individual shards** via the dashboard UI or REST API
-- **Kill all / Recover all** shards at once
-- Shards remain **readable** even when their master is offline
-- Writes fail gracefully when the master is unreachable
+## How it behaves
 
-### Data Consistency
-- **Sync** — re-inserts any master records missing from their target shards
-- **Rebalance** — moves rows from the most-loaded to least-loaded shard within each master's domain
+**Inserts** go to the master first, then to whichever of its online shards has the fewest rows. IDs 1 to 600 are seed data. New rows start at 601 on master 1 and 901 on master 2. Nothing keeps the two ranges apart, so after 300 new rows on master 1 its IDs start to overlap with master 2's, and lookups and deletes always check master 1 first.
 
-### Observability
-- **Grafana dashboards** — CPU, memory, network, shard uptime timeline, container running time
-- **Loki logs** — all insert/delete/error events shipped from the backend via Winston
-- **Prometheus metrics** — custom `shard_online` and `shard_data_rows_total` gauges per shard
-- **Event log / Sync log / Rebalance log** — viewable directly in the dashboard
+**Killing a shard** really stops its container, through the Docker socket. The other shards carry on. If a master is down you can still read its shards, but you can't write to that half.
 
----
+**Sync** goes through every row on the masters and re-inserts any that are missing from their shard. It doesn't remove rows that shouldn't be there.
 
-## 📡 API Reference
+**Rebalance** moves rows from the fullest shard to the emptiest one under the same master, if they differ by more than 10 rows. Recover any stopped shards first. A stopped shard counts as empty, so it gets picked as the destination and nothing moves.
 
-| Method | Endpoint | Description |
-|---|---|---|
-| `GET` | `/api/health` | Health check |
-| `GET` | `/api/status` | All node connectivity + row counts |
-| `GET` | `/api/data` | All rows from every master and shard |
-| `POST` | `/api/add-data` | Bulk insert `{ count, master }` |
-| `POST` | `/api/insert-item` | Manual insert `{ id_barang?, nama_barang?, stok?, master? }` |
-| `DELETE` | `/api/delete-item/:id` | Delete by ID from master + all shards |
-| `GET` | `/api/lookup-item/:id` | Find which master owns an item |
-| `POST` | `/api/kill-shard/:id` | Stop shard container (1–6) |
-| `POST` | `/api/recover-shard/:id` | Start shard container and wait for readiness |
-| `POST` | `/api/kill-all-shards` | Stop all 6 shards |
-| `POST` | `/api/recover-all-shards` | Restart all 6 shards |
-| `POST` | `/api/sync` | Re-sync master → shards |
-| `POST` | `/api/rebalance` | Rebalance rows across shards |
-| `GET` | `/api/events` | Event, sync, and rebalance logs |
-| `GET` | `/metrics` | Prometheus metrics endpoint |
+**Deletes** remove the row from the master and then from its three shards, one after another and not in a transaction. If a shard is down at that moment, it still has the row when it comes back.
 
----
+## API
 
-## 🔍 Checking Logs in Grafana
+The dashboard uses these, and you can call them directly.
 
-1. Open **http://localhost:3001** → **Explore** → select **Loki**
-2. Switch to **Code** mode and use LogQL:
+| | |
+|---|---|
+| `GET /api/status` | which nodes are up, and row counts |
+| `GET /api/data` | rows from every node, up to 5000 each |
+| `GET /api/lookup-item/:id` | find an item and the master that owns it |
+| `GET /api/events` | last 30 events, syncs and rebalances |
+| `POST /api/add-data` | `{ count, master }`, adds 1 to 5000 random items |
+| `POST /api/insert-item` | `{ id_barang?, nama_barang?, stok?, master? }` |
+| `DELETE /api/delete-item/:id` | delete an item |
+| `POST /api/kill-shard/:id`, `/api/recover-shard/:id` | one shard, 1 to 6 |
+| `POST /api/kill-all-shards`, `/api/recover-all-shards` | all six |
+| `POST /api/sync`, `/api/rebalance` | described above |
+| `GET /api/health`, `/metrics` | health check and Prometheus metrics |
+
+Most errors come back as HTTP 200 with `"success": false`, so check the body and not only the status code.
+
+## Logs and metrics
+
+Grafana starts with one dashboard showing container CPU, memory and network, shard uptime and rows per shard. For logs, open Explore, choose Loki and try:
 
 ```logql
-# All backend logs
-{container="backend"}
-
-# Manual inserts only
-{container="backend"} |= "Manual insert"
-
-# Deletions only
-{container="backend"} |= "item_deleted"
-
-# Specific item ID
-{container="backend"} |= "9001"
-
-# Parse as JSON and filter by field
-{container="backend"} | json | event = "item_deleted"
+{app="backend"}
+{app="backend"} |= "Manual insert"
+{container="shard1"}
 ```
 
----
+## Where things are
 
-## 📁 Project Structure
+- `backend/server.js` is the whole API. `backend/public/index.html` is the dashboard.
+- `env/01_master1_init.sql` to `env/08_shard6_init.sql` create and seed the databases.
+- `dashboard/` has the Prometheus, Grafana, Loki and Promtail config.
 
-```
-.
-├── backend/
-│   ├── server.js           # Express API + connection pools + metrics
-│   ├── public/
-│   │   └── index.html      # Dashboard SPA (vanilla JS)
-│   ├── Dockerfile
-│   └── package.json
-├── dashboard/
-│   ├── prometheus.yml       # Scrape config
-│   ├── grafana-datasource.yml
-│   ├── grafana-dashboards.yml
-│   ├── db-dashboard.json    # Auto-provisioned Grafana dashboard
-│   ├── loki-config.yml
-│   └── promtail-config.yml
-├── env/
-│   ├── 01_master1_init.sql  # Schema + seed data for master1
-│   ├── 02_master2_init.sql  # Schema + seed data for master2
-│   └── 0[3-8]_shard*.sql   # Schema for each shard
-├── docker-compose.yml
-├── .env.example
-└── README.md
-```
+`env/01_master_init.sql`, `env/02_shard_init.sql` and `dashboard/dashboard-template.json` are left over from an earlier version with one master and five shards. Nothing loads them. The Postgres exporter still has two queries for tables from that version (`master_data` and `event_queue`), so those metrics don't show up.
 
----
-
-## 🛠️ Tech Stack
-
-- **PostgreSQL 15** — relational storage, one instance per node
-- **Node.js 20 / Express 4** — REST API and static file serving
-- **pg (node-postgres)** — connection pooling with per-node pools
-- **prom-client** — custom Prometheus gauges and histograms
-- **Winston + winston-loki** — structured logging shipped directly to Loki
-- **Grafana / Loki / Promtail** — PLG observability stack
-- **cAdvisor** — container resource metrics
-- **postgres-exporter** — PostgreSQL-specific metrics
-
----
-
-## ⚙️ Configuration
-
-Copy `.env.example` to `.env` and edit before starting:
-
-```env
-POSTGRES_USER=postgres
-POSTGRES_PASSWORD=your_secure_password
-DB_USER=postgres
-DB_PASS=your_secure_password
-GF_SECURITY_ADMIN_USER=admin
-GF_SECURITY_ADMIN_PASSWORD=your_secure_password
-```
-
-> **Note:** The default `docker-compose.yml` uses hardcoded values for simplicity. For any non-local deployment, switch to `.env` references.
-
----
-
-## 📄 License
-
-MIT
+This is for running on your own machine. The backend can control Docker, the passwords are defaults and Grafana gives everyone admin rights, so don't put it on a public server.
